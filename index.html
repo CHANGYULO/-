@@ -138,7 +138,8 @@ label.btn{display:inline-flex;align-items:center}
       <li>速度上下限以 km/h 輸入，只影響之後的量測；換模組或偏角會重算全部紀錄。</li>
       <li>單通道雷達分不出靠近或遠離，回傳給投手的球也會記一筆，可點「刪除」。</li>
       <li>量到的是球接近本壘最後幾公尺的速度，通常比出手球速低約 5–10%。</li>
-      <li>電平條常頂到紅色代表削波，請調低第二級增益。</li>
+      <li>電平條變紅代表放大器飽和，那段時間不計球速。常變紅就調低第二級增益，或請人離開雷達前方 2 公尺內。</li>
+      <li>網頁會自動關掉手機的回音消除、降噪和自動增益，按下開始量測後，狀態列會顯示是否關閉成功。</li>
     </ul>
   </div>
 </section>
@@ -146,7 +147,7 @@ label.btn{display:inline-flex;align-items:center}
 <script>
 {
 /*CORE*/
-const C=299792458;
+const C=299792458,CLIP=0.85;  // 運放約在滿刻度 0.89 飽和（VDD 3.0 V、ADC 參考 3.3 V），留一點餘裕
 const hzPerKmh=S=>2*S.f0*1e9/(C*3.6)*Math.cos((S.ang||0)*Math.PI/180);
 function makeFFT(N){const L=Math.round(Math.log2(N)),rev=new Uint32Array(N),co=new Float64Array(N/2),si=new Float64Array(N/2);
   for(let i=0;i<N;i++){let r=0,x=i;for(let j=0;j<L;j++){r=(r<<1)|(x&1);x>>=1}rev[i]=r}
@@ -165,15 +166,15 @@ async function analyzeSamples(x,fs,S,prog){
   const N=fs>=32000?4096:2048,hop=N>>2,fft=makeFFT(N),w=hann(N),bin=fs/N,K=hzPerKmh(S);
   const W=Math.min(N/2-1,Math.ceil(S.vmax*K*1.15/bin)+2),kLo=Math.max(3,Math.ceil(S.vmin*K/bin)),kHi=Math.min(W-3,Math.floor(S.vmax*K/bin));
   const nF=Math.floor((x.length-N)/hop)+1;if(!(nF>=8))throw new Error('short');
-  const all=new Float32Array(nF*W),re=new Float64Array(N),im=new Float64Array(N);
-  for(let f=0;f<nF;f++){const o=f*hop;for(let i=0;i<N;i++){re[i]=x[o+i]*w[i];im[i]=0}fft(re,im);const b=f*W;
+  const all=new Float32Array(nF*W),clipF=new Uint8Array(nF),re=new Float64Array(N),im=new Float64Array(N);
+  for(let f=0;f<nF;f++){const o=f*hop;let pk=0;for(let i=0;i<N;i++){const v=x[o+i];re[i]=v*w[i];im[i]=0;if(v>pk)pk=v;else if(-v>pk)pk=-v}clipF[f]=pk>CLIP?1:0;fft(re,im);const b=f*W;
     for(let k=0;k<W;k++)all[b+k]=10*Math.log10(re[k]*re[k]+im[k]*im[k]+1e-20);
     if(f%300===299){prog&&prog(f/nF);await new Promise(r=>setTimeout(r,0))}}
   const step=Math.max(1,Math.floor(nF/1500)),cnt=Math.floor((nF-1)/step)+1,col=new Float32Array(cnt),bg=new Float32Array(W);
   for(let k=0;k<W;k++){for(let j=0;j<cnt;j++)col[j]=all[j*step*W+k];col.sort();bg[k]=col[cnt>>1]}
   const out=[],g=makeGrouper(p=>out.push(p),2);
-  for(let f=0;f<nF;f++){const db=all.subarray(f*W,(f+1)*W),d=measure(db,bg,kLo,kHi,bin,K,S.thr);if(d)d.spec={db,bg,bin};g.push((f*hop+N/2)/fs,d)}
-  g.flush();return out}
+  let nc=0;for(let f=0;f<nF;f++){const db=all.subarray(f*W,(f+1)*W),d=clipF[f]?null:measure(db,bg,kLo,kHi,bin,K,S.thr);nc+=clipF[f];if(d)d.spec={db,bg,bin};g.push((f*hop+N/2)/fs,d)}
+  g.flush();out.clipSec=nc*hop/fs;return out}
 function synth(fs,S){const n=Math.round(fs*8),x=new Float32Array(n),K=hzPerKmh(S);let s=12345;
   const u=()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
   for(let i=0;i<n;i++)x[i]=0.02*Math.sqrt(-2*Math.log(u()+1e-12))*Math.cos(2*Math.PI*u())+0.01*Math.sin(2*Math.PI*1500*i/fs);
@@ -232,29 +233,34 @@ async function startLive(){
   an.smoothingTimeConstant=0;an.minDecibels=-160;an.maxDecibels=0;ac.createMediaStreamSource(stream).connect(an);
   fd=new Float32Array(an.frequencyBinCount);td=new Float32Array(an.fftSize);bgL=null;warm=0;grp=makeGrouper(p=>addPitch(p,'live'),3);
   live=true;$('liveBtn').textContent='停止量測';$('dot').classList.add('on');$('modeLbl').textContent='量測中';
-  status(`取樣率 ${ac.sampleRate} Hz，前半秒建立背景雜訊後開始偵測。`);loop()}
+  const tr=stream.getAudioTracks()[0],want={echoCancellation:false,noiseSuppression:false,autoGainControl:false},nm={echoCancellation:'回音消除',noiseSuppression:'降噪',autoGainControl:'自動增益'};
+  let st={};try{st=tr.getSettings()}catch(e){}
+  if(Object.keys(want).some(k=>st[k]===true)){try{await tr.applyConstraints(want);st=tr.getSettings()}catch(e){}}
+  const ks=Object.keys(want),j=f=>ks.filter(f).map(k=>nm[k]).join('、'),on=j(k=>st[k]===true),off=j(k=>st[k]===false),unk=j(k=>typeof st[k]!=='boolean');
+  status(`取樣率 ${ac.sampleRate} Hz。`+(on?`手機沒有關掉${on}，量到的球速可能不準。`:(off?`已關閉${off}`:'')+(off&&unk?'；':'')+(unk?`${unk}手機沒有回報狀態`:'')+'。')+'前半秒建立背景雜訊後開始偵測。',!!on);loop()}
 function stopLive(){live=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());if(ac)ac.close();
   $('liveBtn').textContent='開始量測';$('dot').classList.remove('on');$('modeLbl').textContent='最新一球';$('liveV').textContent='';$('lvl').style.width='0';status('已停止。')}
-function loop(){if(!live)return;an.getFloatFrequencyData(fd);for(let k=0;k<fd.length;k++)if(!isFinite(fd[k]))fd[k]=-200;
+function loop(){if(!live)return;an.getFloatFrequencyData(fd);an.getFloatTimeDomainData(td);for(let k=0;k<fd.length;k++)if(!isFinite(fd[k]))fd[k]=-200;
+  let m=0;for(const v of td)m=Math.max(m,Math.abs(v));const sat=m>CLIP;
   const bin=ac.sampleRate/an.fftSize,K=hzPerKmh(S),W=fd.length,kLo=Math.max(3,Math.ceil(S.vmin*K/bin)),kHi=Math.min(W-3,Math.floor(S.vmax*K/bin));
-  if(!bgL)bgL=Float32Array.from(fd);let d=null;if(warm>30)d=measure(fd,bgL,kLo,kHi,bin,K,S.thr);else warm++;
+  if(!bgL)bgL=Float32Array.from(fd);let d=null;if(warm>30){if(!sat)d=measure(fd,bgL,kLo,kHi,bin,K,S.thr)}else warm++;
   const pk=d?Math.round(d.hz/bin):-99;if(d)d.spec={db:fd.slice(),bg:bgL.slice(),bin};
-  for(let k=0;k<W;k++)bgL[k]+=(Math.abs(k-pk)<=4?0.008:0.04)*(fd[k]-bgL[k]);
-  grp.push(ac.currentTime,d);$('liveV').textContent=d?`即時 ${fmt(d.v)} ${uL()}`:'';
-  an.getFloatTimeDomainData(td);let m=0;for(const v of td)m=Math.max(m,Math.abs(v));const l=$('lvl');l.style.width=Math.min(100,m*100)+'%';l.style.background=m>0.95?'#d9342a':'#2f9e63';
+  if(!sat)for(let k=0;k<W;k++)bgL[k]+=(Math.abs(k-pk)<=4?0.008:0.04)*(fd[k]-bgL[k]);
+  grp.push(ac.currentTime,d);$('liveV').textContent=sat?'訊號飽和，這段不計':d?`即時 ${fmt(d.v)} ${uL()}`:'';
+  const l=$('lvl');l.style.width=Math.min(100,m*100)+'%';l.style.background=sat?'#d9342a':'#2f9e63';
   if(++frame%2===0)drawSpec(fd,bgL,bin,d?d.hz:null);raf=requestAnimationFrame(loop)}
 
 async function runAnalysis(x,fs,src,note){
   try{const out=await analyzeSamples(x,fs,S,p=>status(`分析中 ${Math.round(p*100)}%`));out.forEach(p=>addPitch(p,src));
-    if(!out.length)render();status(`分析完成：找到 ${out.length} 球。${note||''}`,!!note&&/削波/.test(note))}
+    if(out.clipSec>0)note=(note||'')+`有約 ${Math.max(0.1,out.clipSec).toFixed(1)} 秒訊號飽和，那段不計球速；常發生就調低第二級增益，或請人離開雷達前方。`;
+    if(!out.length)render();status(`分析完成：找到 ${out.length} 球。${note||''}`,!!note&&/飽和/.test(note))}
   catch(e){status(e.message==='short'?'錄音太短，至少要 1 秒。':'分析失敗，請換一個檔案再試。',true)}}
 $('file').addEventListener('change',async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;status('讀取中…');
   try{const buf=await f.arrayBuffer(),O=window.OfflineAudioContext||window.webkitOfflineAudioContext,ctx=new O(1,1,48000);
     const ab=await new Promise((res,rej)=>{const p=ctx.decodeAudioData(buf,res,rej);if(p&&p.catch)p.catch(rej)});
     const fs=ab.sampleRate,max=fs*600;let n=Math.min(ab.length,max),x=new Float32Array(n);
     for(let ch=0;ch<ab.numberOfChannels;ch++){const a=ab.getChannelData(ch);for(let i=0;i<n;i++)x[i]+=a[i]/ab.numberOfChannels}
-    let clip=0;for(let i=0;i<n;i++)if(Math.abs(x[i])>0.98)clip++;
-    let note=ab.length>max?'只分析了前 10 分鐘。':'';if(clip>n*1e-4)note+='錄音有削波，請調低第二級增益。';
+    const note=ab.length>max?'只分析了前 10 分鐘。':'';
     await runAnalysis(x,fs,'file',note)}
   catch(err){status('無法讀取這個音訊檔，請改存成 m4a 或 wav 再試。',true)}});
 $('simBtn').addEventListener('click',()=>{status('產生模擬訊號…');setTimeout(()=>runAnalysis(synth(48000,S),48000,'sim','（模擬訊號，預期 128、112、58 km/h 附近）'),0)});
