@@ -140,6 +140,7 @@ label.btn{display:inline-flex;align-items:center}
       <li>量到的是球接近本壘最後幾公尺的速度，通常比出手球速低約 5–10%。</li>
       <li>電平條變紅代表放大器飽和，那段時間不計球速。常變紅就調低第二級增益，或請人離開雷達前方 2 公尺內。</li>
       <li>網頁會自動關掉手機的回音消除、降噪和自動增益，按下開始量測後，狀態列會顯示是否關閉成功。</li>
+      <li>有插雷達板時，網頁會自動改用板子（HB100 Radar Mic），狀態列會寫出目前用的輸入；正在收音時板子的燈是藍色。</li>
     </ul>
   </div>
 </section>
@@ -227,8 +228,19 @@ function addPitch(p,src){p.src=src;if(src==='live')p.when=new Date().toLocaleTim
 
 let live=false,ac,an,stream,fd,td,bgL,warm,grp,frame=0,raf;
 async function startLive(){
-  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}})}
+  const AC={echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1};
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:AC})}
   catch(e){status('無法使用麥克風：這個頁面在 Claude 裡會被擋。請改用「分析錄音檔」，或把 HTML 放到 https 網址再開。',true);return}
+  try{  // 有插雷達板就改用它，不用手機內建麥克風
+    const devs=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='audioinput');
+    const pick=devs.find(d=>/HB100|Radar/i.test(d.label))||devs.find(d=>/USB/i.test(d.label));
+    const cur=stream.getAudioTracks()[0].getSettings().deviceId;
+    if(pick&&pick.deviceId&&pick.deviceId!==cur){
+      stream.getTracks().forEach(t=>t.stop());
+      try{stream=await navigator.mediaDevices.getUserMedia({audio:{...AC,deviceId:{exact:pick.deviceId}}})}
+      catch(e){stream=await navigator.mediaDevices.getUserMedia({audio:AC})}
+    }
+  }catch(e){}
   ac=new(window.AudioContext||window.webkitAudioContext)();await ac.resume();an=ac.createAnalyser();an.fftSize=ac.sampleRate>=32000?4096:2048;
   an.smoothingTimeConstant=0;an.minDecibels=-160;an.maxDecibels=0;ac.createMediaStreamSource(stream).connect(an);
   fd=new Float32Array(an.frequencyBinCount);td=new Float32Array(an.fftSize);bgL=null;warm=0;grp=makeGrouper(p=>addPitch(p,'live'),3);
@@ -237,7 +249,8 @@ async function startLive(){
   let st={};try{st=tr.getSettings()}catch(e){}
   if(Object.keys(want).some(k=>st[k]===true)){try{await tr.applyConstraints(want);st=tr.getSettings()}catch(e){}}
   const ks=Object.keys(want),j=f=>ks.filter(f).map(k=>nm[k]).join('、'),on=j(k=>st[k]===true),off=j(k=>st[k]===false),unk=j(k=>typeof st[k]!=='boolean');
-  status(`取樣率 ${ac.sampleRate} Hz。`+(on?`手機沒有關掉${on}，量到的球速可能不準。`:(off?`已關閉${off}`:'')+(off&&unk?'；':'')+(unk?`${unk}手機沒有回報狀態`:'')+'。')+'前半秒建立背景雜訊後開始偵測。',!!on);loop()}
+  const inLbl=(tr&&tr.label)||'',board=/HB100|Radar|USB/i.test(inLbl),notBoard=inLbl&&!board;
+  status((notBoard?`目前用的是「${inLbl}」，不是雷達板：請確認板子已插上手機、燈是白色，再重新整理頁面按開始。`:inLbl?`輸入：${inLbl}。`:'')+`取樣率 ${ac.sampleRate} Hz。`+(on?`手機沒有關掉${on}，量到的球速可能不準。`:(off?`已關閉${off}`:'')+(off&&unk?'；':'')+(unk?`${unk}手機沒有回報狀態`:'')+'。')+'前半秒建立背景雜訊後開始偵測。',!!on||!!notBoard);loop()}
 function stopLive(){live=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());if(ac)ac.close();
   $('liveBtn').textContent='開始量測';$('dot').classList.remove('on');$('modeLbl').textContent='最新一球';$('liveV').textContent='';$('lvl').style.width='0';status('已停止。')}
 function loop(){if(!live)return;an.getFloatFrequencyData(fd);an.getFloatTimeDomainData(td);for(let k=0;k<fd.length;k++)if(!isFinite(fd[k]))fd[k]=-200;
